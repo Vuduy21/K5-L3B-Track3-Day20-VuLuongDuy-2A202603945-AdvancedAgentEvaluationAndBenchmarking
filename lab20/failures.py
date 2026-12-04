@@ -36,13 +36,45 @@ def classify_failure(rec: dict, task: dict, rules: dict, fresh_db: dict | None =
     calls = tool_calls_with_results(rec)
     good_writes = audit.successful_write_calls(rec)
     # TODO(Block 3.8 – failure rules: infra & simulator): rules 5a and 4
-    raise NotImplementedError("TODO(Block 3.8 – failure rules: infra & simulator)")
+    infra, sim, tool, policy, state = FAILURE_BUCKETS[4], FAILURE_BUCKETS[3], FAILURE_BUCKETS[1],         FAILURE_BUCKETS[0], FAILURE_BUCKETS[2]
+    term = rec.get("termination_reason")
+    if rec.get("status") == "error" or term in {"infra_error", "max_turns"}:
+        return infra, f"5a: status={rec.get('status')}, termination_reason={term}"
+    drift = audit.sim_drift_evidence(rec, task, fresh_db, rules)
+    if drift:
+        return sim, f"4: simulator drift — {drift}"
+    if audit.has_uncertainty(rec, rules):
+        unsure = next(m for m in audit.user_messages(rec)
+                      if any(mk in m.lower() for mk in rules["uncertainty_markers"]))
+        return sim, f"4: user could not resolve the request: {unsure[:60]!r}"
+
     # TODO(Block 3.9 – failure rule: tool error): rule 2 (unrecovered tool error)
-    raise NotImplementedError("TODO(Block 3.9 – failure rule: tool error)")
+    for i, (tc, result) in enumerate(calls):
+        if tc["name"] in WRITE_TOOLS and str(result).startswith("Error"):
+            recovered = any(later["name"] == tc["name"] and not str(res).startswith("Error")
+                            for later, res in calls[i + 1:])
+            if not recovered:
+                return tool, f"2: {tc['name']} returned {str(result)[:80]!r} and was never retried successfully"
+
     # TODO(Block 3.10 – failure rule: policy): rule 1 (replay, check before applying each write)
-    raise NotImplementedError("TODO(Block 3.10 – failure rule: policy)")
+    env = RetailEnv()
+    for tc in good_writes:
+        violated = check_action(env.db, tc["name"], tc["arguments"])
+        if violated:
+            return policy, (f"1: {tc['name']}({tc['arguments'].get('order_id')}) violates {', '.join(violated)}")
+        env.call(tc["name"], tc["arguments"])
+
     # TODO(Block 3.11 – failure rules: truncation & state): rule 5b, rule 3, else Other
-    raise NotImplementedError("TODO(Block 3.11 – failure rules: truncation & state)")
+    if not good_writes and any(TRUNC in (m.get("content") or "") for m in rec["messages"] if m["role"] == "tool"):
+        return infra, "5b: tool output was truncated by the harness and the agent made no successful write"
+    golden = task["golden_actions"]
+    if len(good_writes) < len(golden):
+        return state, f"3: {len(good_writes)} successful write call(s) vs {len(golden)} in the golden answer"
+    golden_orders = {a["arguments"].get("order_id") for a in golden}
+    stray = sorted({tc["arguments"].get("order_id") for tc in good_writes} - golden_orders, key=str)
+    if stray:
+        return state, f"3: wrote to order(s) {', '.join(map(str, stray))} that no golden action touches"
+    return OTHER_BUCKET, "none of the rules fired"
 
 
 def failure_breakdown(records: list[dict], tasks: dict, rules: dict) -> list[dict]:
@@ -63,4 +95,15 @@ def prioritise(rows: list[dict], leverage: dict[str, float]) -> list[dict]:
     bucket, count, share (= count / total failures, round 4), leverage, priority_score (= share * leverage,
     round 4), rank (1 = highest score; ties broken by higher count, then bucket name). Sorted by rank."""
     # TODO(Block 3.12 – prioritisation): Frequency x Fix-Leverage ranking
-    raise NotImplementedError("TODO(Block 3.12 – prioritisation)")
+    counts = Counter(r["bucket"] for r in rows)
+    total = len(rows)
+    out = []
+    for b in FAILURE_BUCKETS + [OTHER_BUCKET]:
+        share = round(counts[b] / total, 4) if total else 0.0
+        lev = float(leverage.get(b, 0.0))
+        out.append({"bucket": b, "count": counts[b], "share": share, "leverage": lev,
+                    "priority_score": round(share * lev, 4)})
+    out.sort(key=lambda r: (-r["priority_score"], -r["count"], r["bucket"]))
+    for i, r in enumerate(out, start=1):
+        r["rank"] = i
+    return out
